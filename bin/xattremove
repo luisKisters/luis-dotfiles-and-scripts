@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""List, explain, remove, and verify extended file attributes."""
+
+from __future__ import annotations
+
+import os
+import platform
+import ctypes
+import subprocess
+import sys
+from collections.abc import Iterator
+
+
+DESCRIPTIONS = {
+    "com.apple.quarantine": "Gatekeeper download quarantine; can block or warn before opening",
+    "com.apple.provenance": "macOS security provenance; SIP-protected on current macOS",
+    "com.apple.macl": "macOS access-control metadata; system-protected on current macOS",
+    "com.apple.FinderInfo": "Finder flags, labels, and legacy file type information",
+    "com.apple.ResourceFork": "legacy resource-fork data used by some Mac files",
+    "com.apple.metadata:_kMDItemUserTags": "Finder tags",
+    "com.apple.metadata:kMDItemWhereFroms": "download source URL history",
+    "com.apple.metadata:kMDItemDownloadedDate": "download date metadata",
+    "com.apple.metadata:kMDItemFinderComment": "Finder comment",
+    "com.apple.lastuseddate#PS": "last-used date maintained by macOS",
+    "com.apple.TextEncoding": "text encoding and language metadata",
+    "com.apple.decmpfs": "macOS transparent file-compression metadata",
+    "system.posix_acl_access": "Linux POSIX access control list",
+    "system.posix_acl_default": "Linux default directory access control list",
+}
+
+
+def usage(stream: object = sys.stdout) -> None:
+    print(
+        """Usage:
+  xattremove PATH [...]         Remove and verify extended attributes
+  xattremove remove PATH [...]  Same as above
+  xattremove list PATH [...]    List and explain extended attributes
+  xattremove help               Show this help
+
+No sudo is needed. sudo cannot bypass macOS SIP protection.""",
+        file=stream,
+    )
+
+
+def describe(name: str) -> str:
+    if name in DESCRIPTIONS:
+        return DESCRIPTIONS[name]
+    if name.startswith("com.apple.cs."):
+        return "macOS code-signing metadata"
+    if name.startswith("user."):
+        return "application-defined user metadata"
+    if name.startswith("security."):
+        return "Linux security-module metadata"
+    if name.startswith("trusted."):
+        return "Linux privileged trusted metadata"
+    if name.startswith("system."):
+        return "operating-system metadata"
+    return "unknown or application-specific metadata"
+
+
+def walk(path: str) -> Iterator[str]:
+    yield path
+    if not os.path.isdir(path) or os.path.islink(path):
+        return
+    for root, directories, files in os.walk(path, followlinks=False):
+        directories.sort()
+        files.sort()
+        for name in directories:
+            yield os.path.join(root, name)
+        for name in files:
+            yield os.path.join(root, name)
+
+
+def linux_error(path: str) -> OSError:
+    error_number = ctypes.get_errno()
+    return OSError(error_number, os.strerror(error_number), path)
+
+
+def linux_list_attributes(path: str) -> list[str]:
+    libc = ctypes.CDLL(None, use_errno=True)
+    encoded_path = os.fsencode(path)
+    size = libc.llistxattr(encoded_path, None, 0)
+    if size < 0:
+        raise linux_error(path)
+    if size == 0:
+        return []
+    buffer = ctypes.create_string_buffer(size)
+    result = libc.llistxattr(encoded_path, buffer, size)
+    if result < 0:
+        raise linux_error(path)
+    return sorted(
+        name.decode("utf-8", errors="surrogateescape")
+        for name in buffer.raw[:result].split(b"\0")
+        if name
+    )
+
+
+def macos_xattr(arguments: list[str], path: str) -> subprocess.CompletedProcess[str]:
+    command = ["/usr/bin/xattr"]
+    if arguments and arguments[0] == "-d":
+        command.append("-d")
+        if os.path.islink(path):
+            command.append("-s")
+        command.extend(arguments[1:])
+    else:
+        if os.path.islink(path):
+            command.append("-s")
+        command.extend(arguments)
+    command.append(path)
+    return subprocess.run(command, text=True, capture_output=True, check=False)
+
+
+def list_attributes(path: str) -> list[str]:
+    if platform.system() == "Darwin":
+        result = macos_xattr([], path)
+        if result.returncode != 0:
+            message = result.stderr.strip() or "xattr failed"
+            raise OSError(result.returncode, message, path)
+        return sorted(line for line in result.stdout.splitlines() if line)
+    return linux_list_attributes(path)
+
+
+def remove_attribute(path: str, attribute: str) -> None:
+    if platform.system() == "Darwin":
+        result = macos_xattr(["-d", attribute], path)
+        if result.returncode != 0:
+            message = result.stderr.strip() or "xattr failed"
+            raise OSError(result.returncode, message, path)
+        return
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    result = libc.lremovexattr(os.fsencode(path), os.fsencode(attribute))
+    if result < 0:
+        raise linux_error(path)
+
+
+def print_attribute(path: str, attribute: str, stream: object = sys.stdout) -> None:
+    print(f"{path}: {attribute} — {describe(attribute)}", file=stream)
+
+
+def list_mode(inputs: list[str]) -> int:
+    status = 0
+    for input_path in inputs:
+        path = os.path.abspath(input_path)
+        if not os.path.lexists(path):
+            print(f"xattremove: not found: {input_path}", file=sys.stderr)
+            status = 1
+            continue
+
+        found = False
+        try:
+            for item in walk(path):
+                for attribute in list_attributes(item):
+                    found = True
+                    print_attribute(item, attribute)
+        except OSError as error:
+            print(f"xattremove: cannot list {input_path}: {error}", file=sys.stderr)
+            status = 1
+            continue
+
+        if not found:
+            print(f"{input_path} — no extended attributes")
+    return status
+
+
+def remove_mode(inputs: list[str]) -> int:
+    status = 0
+    for input_path in inputs:
+        path = os.path.abspath(input_path)
+        if not os.path.lexists(path):
+            print(f"xattremove: not found: {input_path}", file=sys.stderr)
+            status = 1
+            continue
+
+        removed_count = 0
+        errors: list[tuple[str, str, OSError]] = []
+        remaining: list[tuple[str, str]] = []
+
+        for item in walk(path):
+            try:
+                attributes = list_attributes(item)
+            except OSError as error:
+                errors.append((item, "<list>", error))
+                continue
+
+            for attribute in attributes:
+                try:
+                    remove_attribute(item, attribute)
+                except OSError as error:
+                    errors.append((item, attribute, error))
+
+            try:
+                after_attributes = list_attributes(item)
+                removed_count += len(set(attributes) - set(after_attributes))
+                remaining.extend((item, attribute) for attribute in after_attributes)
+            except OSError as error:
+                errors.append((item, "<verify>", error))
+
+        print(f"Removed {removed_count} extended attribute(s): {input_path}")
+
+        if errors:
+            status = 1
+            print("xattremove: these operations failed:", file=sys.stderr)
+            for item, attribute, error in errors:
+                print(f"{item}: {attribute} — {error}", file=sys.stderr)
+
+        if remaining:
+            status = 1
+            print("xattremove: the operating system kept these attributes:", file=sys.stderr)
+            for item, attribute in remaining:
+                print_attribute(item, attribute, sys.stderr)
+            if platform.system() == "Darwin":
+                print(
+                    "xattremove: sudo will not remove SIP-protected attributes.",
+                    file=sys.stderr,
+                )
+    return status
+
+
+def main(arguments: list[str]) -> int:
+    if not arguments or arguments[0] in {"help", "-h", "--help"}:
+        usage(sys.stdout if arguments else sys.stderr)
+        return 0 if arguments else 2
+
+    mode = "remove"
+    if arguments[0] in {"list", "remove"}:
+        mode = arguments.pop(0)
+    if not arguments:
+        usage(sys.stderr)
+        return 2
+
+    if mode == "list":
+        return list_mode(arguments)
+    return remove_mode(arguments)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
