@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon.svg" width="96" height="96" alt="dotfiles and scripts icon"></p>
+
 # Luis dotfiles and scripts
 
 Small, auditable tools for macOS and Linux.
